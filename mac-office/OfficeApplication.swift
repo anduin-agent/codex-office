@@ -141,11 +141,15 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var usageDetailWindow: UsageDetailWindow?
     private var chrome: OfficeChrome!
     private var statusItem: NSStatusItem!
+    private var unreadDot: OfficeUnreadDot?
+    private var alertInbox = OfficeAlertInbox()
+    private var alertsWindow: OfficeAlertsWindow?
     private var statusTitle = ""
     private let statusMenu = NSMenu()
     private let menuLog = Logger(subsystem: "local.codex-office", category: "MenuBar")
     private var activityItem: NSMenuItem!
     private var metricItem: NSMenuItem!
+    private var alertsItem: NSMenuItem!
     private var usageItem: NSMenuItem!
     private var settingsItem: NSMenuItem!
     private var quitItem: NSMenuItem!
@@ -257,6 +261,7 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
         loadScene()
         pollTask = Self.poll { [weak self] in await self?.refreshActivity() }
         usagePollTask = Self.poll { [weak self] in await self?.refreshUsage() }
+        menuLog.info("Started local activity and reminder polling")
     }
 
     private static func poll(_ refresh: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
@@ -287,6 +292,7 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
         closePipeline()
         releaseTask?.cancel()
         tokenMeter?.stop()
+        alertsWindow?.hide(animated: false)
         stopClickMonitors()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "office")
     }
@@ -301,6 +307,11 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
             button.target = self
             button.action = #selector(statusItemClicked(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            let dot = OfficeUnreadDot(frame: NSRect(x: 22, y: button.bounds.midY + 3, width: 8, height: 8))
+            dot.autoresizingMask = [.minYMargin, .maxYMargin]
+            dot.isHidden = true
+            button.addSubview(dot)
+            unreadDot = dot
         }
         createMenuItems()
     }
@@ -311,6 +322,9 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
         activityItem.isEnabled = false
         metricItem = statusMenu.addItem(withTitle: "", action: nil, keyEquivalent: "")
         metricItem.isEnabled = false
+        alertsItem = statusMenu.addItem(withTitle: "", action: #selector(openAlerts), keyEquivalent: "")
+        alertsItem.target = self
+        alertsItem.isHidden = true
         windowItem = statusMenu.addItem(withTitle: "", action: #selector(toggleWindow), keyEquivalent: "")
         windowItem.target = self
         usageItem = statusMenu.addItem(withTitle: "", action: #selector(openUsage), keyEquivalent: "")
@@ -324,6 +338,7 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func updateStaticMenuTitles() {
+        alertsItem?.title = language.text("显示通知", "Show Notifications")
         usageItem?.title = language.text("用量统计…", "Usage…")
         settingsItem?.title = language.text("设置…", "Settings…")
         quitItem?.title = language.text("退出 Codex Office", "Quit Codex Office")
@@ -333,6 +348,7 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
         let event = NSApp.currentEvent
         if event?.type == .rightMouseUp || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true) {
             menuLog.debug("Opening menu bar context menu")
+            alertsWindow?.hide()
             refreshMenu()
             // Attach the menu only while AppKit presents it, so normal clicks still invoke this action.
             statusItem.menu = statusMenu
@@ -342,6 +358,10 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
             // Leave the menu bar's click tracking before ordering the office window.
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                if self.alertsWindow?.isPresented == true {
+                    self.alertsWindow?.hide()
+                    return
+                }
                 self.toggleWindow()
                 self.menuLog.debug("Menu bar click: office visible = \(self.windowVisible, privacy: .public)")
             }
@@ -396,8 +416,10 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func refreshMenu() {
         guard activityItem != nil else { return }
-        let waiting = snapshot?.waitingRoots ?? 0
-        let count = snapshot?.runningRoots
+        let waitingRoots = Set(alertInbox.display.waiting.map(\.rootID))
+        let sceneWaiting = snapshot?.waitingRoots ?? 0
+        let waiting = max(sceneWaiting, waitingRoots.count)
+        let count = snapshot?.runningRoots.map { max(0, $0 - (waiting - sceneWaiting)) }
         let status: String
         if let count {
             let running = language.text("进行中的主会话 \(count) 个", "\(count) active \(count == 1 ? "chat" : "chats")")
@@ -432,10 +454,20 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
             }
             statusTitle = title
         }
-        let description = "Codex Office · \(metricStatus) · \(status)"
+        let unread = alertInbox.display.completions.count
+        unreadDot?.isHidden = unread == 0
+        let unreadLabel = unread == 0 ? "" : language.text(" · \(unread) 个未读结果", " · \(unread) unread results")
+        let description = "Codex Office · \(metricStatus) · \(status)" + unreadLabel
         button?.toolTip = description
         button?.setAccessibilityLabel(description)
+        alertsItem.isHidden = alertInbox.display.isEmpty
         windowItem.title = windowVisible ? language.text("隐藏办公室", "Hide Office") : language.text("显示办公室", "Show Office")
+    }
+
+    @objc private func openAlerts() {
+        DispatchQueue.main.async { [weak self] in
+            self?.showAlertsWindow()
+        }
     }
 
     @objc private func openSettings() {
@@ -486,6 +518,21 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var statusButtonFrame: NSRect? {
         guard let button = statusItem?.button, let buttonWindow = button.window else { return nil }
         return buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+    }
+
+    private func showAlertsWindow() {
+        guard statusItem != nil, !alertInbox.display.isEmpty else { return }
+        let anchor = statusButtonFrame
+        let anchoredScreen = anchor.flatMap { rect in NSScreen.screens.first { $0.frame.intersects(rect) } }
+        guard let screen = anchoredScreen ?? NSScreen.main else { return }
+        if alertsWindow == nil {
+            alertsWindow = OfficeAlertsWindow { [weak self] id in
+                guard let self else { return }
+                self.openChat(id, from: self.alertsWindow?.hostWindow)
+            }
+        }
+        alertsWindow?.update(alertInbox.display, language: language)
+        alertsWindow?.show(anchor: anchoredScreen == nil ? nil : anchor, screen: screen.visibleFrame)
     }
 
     private func positionWindow() {
@@ -569,6 +616,7 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
         if windowVisible { positionWindow() }
+        if alertsWindow?.isPresented == true { showAlertsWindow() }
     }
 
     private func loadScene() {
@@ -642,12 +690,16 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func refreshActivity() async {
-        let result = (try? await activityCollector.snapshot()).flatMap(ActivitySnapshot.init(data:))
+        let sample = try? await activityCollector.snapshot()
+        let result = sample.flatMap { ActivitySnapshot(data: $0.scene) }
         guard !Task.isCancelled else { return }
         snapshot = result ?? ActivitySnapshot()
         applyMenuBarMetric(result?.payload["menu_bar_metric"])
         if applyOfficeLanguage() { pushLanguage() }
+        let openAlerts = sample.map { alertInbox.update($0.alerts) } ?? false
+        alertsWindow?.update(alertInbox.display, language: language)
         refreshMenu()
+        if openAlerts || alertsWindow?.isPresented == true { showAlertsWindow() }
         pushSnapshot()
     }
 
@@ -1039,6 +1091,7 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
         language = resolved
         chrome?.setLanguage(resolved)
         usageDetailWindow?.setLanguage(resolved)
+        alertsWindow?.update(alertInbox.display, language: resolved)
         updateStaticMenuTitles()
         return true
     }
@@ -1417,7 +1470,7 @@ extension OfficeApplication {
     }
 
     var offscreenMenuBar: (title: String, items: [String]) {
-        (statusTitle, statusMenu.items.filter { !$0.isSeparatorItem }.map(\.title))
+        (statusTitle, statusMenu.items.filter { !$0.isSeparatorItem && !$0.isHidden }.map(\.title))
     }
 
     func stopOffscreenPanel() {

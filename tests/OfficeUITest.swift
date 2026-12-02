@@ -79,6 +79,7 @@ enum OfficeUITest {
                 try await office.primeOffscreenUsage()
                 try checkMaterials(panel, view)
                 try checkToolbarLayout()
+                try checkAlerts()
                 try checkReleaseVersions()
                 try await checkToolbar(panel, view)
                 try await checkPlusQuota(office, panel, view, home: home)
@@ -301,6 +302,48 @@ enum OfficeUITest {
         }
         guard !panel.isVisible, !panel.isKeyWindow, !NSApp.isActive else {
             throw Failure("Toolbar layout verification must stay offscreen")
+        }
+    }
+
+    @MainActor
+    private static func checkAlerts() throws {
+        let now = Date()
+        let chat = "a"
+        let completed = OfficeCompletedChat(id: chat, title: "Completed chat", turn: "turn-one", completedAt: now)
+        let waiting = OfficeWaitingChat(id: "b", rootID: "b", title: "Pending chat", isQuestion: true, questions: [
+            OfficeInputQuestion(id: "call:0", title: "Choose a row count", options: ["One", "Two", "Three"]),
+            OfficeInputQuestion(id: "call:1", title: "Choose a color", options: ["Blue", "Green"]),
+        ])
+        var inbox = OfficeAlertInbox(startedAt: now.addingTimeInterval(-1))
+        let baseline = OfficeActivityAlerts(unread: [], hasActivitySource: true)
+        guard !inbox.update(baseline, now: now) else { throw Failure("Unexpected initial alert") }
+        let incoming = OfficeActivityAlerts(completions: [completed], waiting: [waiting], unread: [chat], hasActivitySource: true)
+        guard inbox.update(incoming, now: now), !inbox.update(incoming, now: now.addingTimeInterval(60)) else {
+            throw Failure("An unchanged poll must preserve the reminder without opening it again")
+        }
+        var opened: String?
+        let panel = OfficeAlertsWindow { opened = $0 }
+        panel.update(inbox.display, language: .english)
+        let content = panel.offscreenDocument(width: 320)
+        let labels = content.subviews.compactMap { $0 as? NSTextField }
+        let expected = ["Choose a row count", "•  One", "•  Two", "•  Three", "Choose a color", "•  Blue", "•  Green"]
+        let buttons = content.subviews.compactMap { $0 as? NSButton }
+        guard expected.allSatisfy({ text in labels.contains { $0.stringValue == text && !$0.isEditable } }),
+              buttons.map(\.title) == ["Open Codex Chat", "Completed chat"], let openChat = buttons.first
+        else { throw Failure("Questions and options must be read-only, with an action to open the original chat") }
+        openChat.performClick(nil)
+        guard opened == waiting.id, !panel.hostWindow.isVisible, !NSApp.isActive else {
+            throw Failure("The reminder link must target the expected chat and stay offscreen during verification")
+        }
+        let screen = NSRect(x: -800, y: 10, width: 800, height: 600)
+        let anchor = NSRect(x: -100, y: 608, width: 84, height: 24)
+        let frame = OfficeAlertsWindow.frame(anchor: anchor, screen: screen, preferredHeight: 900)
+        guard screen.contains(frame), frame.maxY == anchor.minY else {
+            throw Failure("The alert panel must fit its screen and attach below the status item")
+        }
+        let read = OfficeActivityAlerts(completions: [completed], waiting: [], unread: [], hasActivitySource: true)
+        guard !inbox.update(read, now: now), inbox.display.isEmpty else {
+            throw Failure("Reading the final alert must clear the unread panel")
         }
     }
 
@@ -1822,6 +1865,19 @@ enum OfficeUITest {
         try FileManager.default.removeItem(at: source)
         try FileManager.default.removeItem(at: second)
         _ = try await view.evaluateJavaScript("document.querySelector('#close-settings').click()")
+        try await expect("Custom skins are larger on the main and helper desks without stretching", panel, view, """
+            (() => {
+                const marker = document.querySelector('.chat-marker[data-thread-id=skin-root]');
+                const sceneScale = parseFloat(marker.style.maxWidth)/1.58;
+                const images = window.sceneSkinImages();
+                return images.length===2 && images.every(image => {
+                    const {width,height} = image.getBoundingClientRect();
+                    const roleScale = image.dataset.robotId==='skin-root' ? 1 : .67;
+                    return Math.abs(Math.max(width,height)-1.632*sceneScale*roleScale)<1 &&
+                        Math.abs(width/height-image.naturalWidth/image.naturalHeight)<.02;
+                });
+            })()
+            """)
         try await expect("Skin images are layered in front of the desk canvas", panel, view, """
             (() => {
                 const canvas = document.querySelector('.stage canvas:not([hidden])');
@@ -1861,7 +1917,6 @@ enum OfficeUITest {
                 });
                 window.samplesWithDesks = window.deskSamples();
                 window.skinLink = document.querySelector('.agent-link[data-agent=skin-child]');
-                window.deskLinkPoint = [window.skinLink.style.left,window.skinLink.style.top].join(',');
                 document.querySelector('[name=show_skin_desks]').click();
             })()
             """)
@@ -1872,15 +1927,18 @@ enum OfficeUITest {
                 const stage = document.querySelector('.stage').getBoundingClientRect();
                 const x = stage.left+parseFloat(link.style.left), y = stage.top+parseFloat(link.style.top);
                 const angle = parseFloat(link.style.transform.slice(7)), length = parseFloat(link.style.width);
-                const atSkin = (id,px,py) => {
+                const atSkinEdge = (id,px,py) => {
                     const r = document.querySelector('.robot-skins [data-robot-id='+id+']').getBoundingClientRect();
-                    return px>=r.left-2 && px<=r.right+2 && py>=r.top-2 && py<=r.bottom+2;
+                    const relative = Math.max(Math.abs(px-r.left-r.width/2)/r.width,Math.abs(py-r.top-r.height/2)/r.height);
+                    return Math.abs(relative-.5)<.03;
                 };
+                const layer = selector => Number(getComputedStyle(document.querySelector(selector)).zIndex);
                 return document.querySelector('#settings-feedback').textContent==='已保存' &&
                     window.deskSamples().every((sample,index) => sample!==window.samplesWithDesks[index]) &&
-                    [link.style.left,link.style.top].join(',')!==window.deskLinkPoint &&
-                    atSkin('skin-root',x,y) &&
-                    atSkin('skin-child',x+length*Math.cos(angle),y+length*Math.sin(angle)) &&
+                    length>=14 && atSkinEdge('skin-root',x,y) &&
+                    atSkinEdge('skin-child',x+length*Math.cos(angle),y+length*Math.sin(angle)) &&
+                    layer('.robot-skins')<layer('.agent-links') && layer('.agent-links')<layer('.annotations') &&
+                    getComputedStyle(link).filter.includes('drop-shadow') &&
                     (matchMedia('(prefers-reduced-motion: reduce)').matches ||
                         getComputedStyle(link,'::after').animationName==='agent-signal');
             })()
@@ -2001,6 +2059,87 @@ enum OfficeUITest {
         guard storage.load() == Array(repeating: gif,count: 151) else {
             throw Failure("The complete set of 151 original GIFs was not saved")
         }
+        _ = try await view.evaluateJavaScript("""
+            for (let i=0; i<3; i++) document.querySelector('#office-zoom-out').click();
+            """)
+        try await expect("At low zoom only the helper shrinks to give the skin link 14 points of space", panel, view, """
+            (() => {
+                const [root,helper] = ['skin-root','skin-child'].map(id => document.querySelector('.robot-skins [data-robot-id='+id+']'));
+                const link = document.querySelector('.agent-link[data-agent=skin-child]');
+                if (!root || !helper || !link) return false;
+                const longSide = node => Math.max(node.offsetWidth,node.offsetHeight);
+                return document.querySelector('#office-zoom-value').value==='70%' &&
+                    longSide(helper)/longSide(root)<.67*.92 && parseFloat(link.style.width)>=14;
+            })()
+            """)
+        _ = try await view.evaluateJavaScript("""
+            document.querySelector('#office-zoom-reset').click();
+            const now = new Date(Date.now()+5000).toISOString();
+            const [root,helper] = window.skinFixture.threads;
+            const neighbor = {id:'skin-neighbor',root_id:'skin-neighbor',title:'邻组',project_id:'neighbor',status:'running',last_activity:now};
+            window.officeSetSnapshot({...window.skinFixture,collected_at:now,projects:[{id:'neighbor',name:'邻组'}],
+                threads:[root,helper,neighbor]},null,{});
+            document.querySelector('.chat-marker[data-thread-id=skin-neighbor]').click();
+            """)
+        try await expect("Selecting a different main chat clears the previous helper highlight", panel, view, """
+            !!document.querySelector('.chat-marker[data-thread-id=skin-neighbor][aria-pressed=true]') &&
+            !!document.querySelector('.agent-link[data-agent=skin-child]:not([data-selected])') &&
+            !!document.querySelector('.robot-skins [data-robot-id=skin-child]:not([data-selected])')
+            """)
+        _ = try await view.evaluateJavaScript("document.querySelector('.chat-marker[data-thread-id=skin-root]').click()")
+        try await expect("Selecting the owner highlights its helper and emphasizes the same link", panel, view, """
+            (() => {
+                const link = document.querySelector('.agent-link[data-agent=skin-child][data-selected]');
+                const helper = document.querySelector('.robot-skins [data-robot-id=skin-child][data-selected]');
+                return !!link && !!helper && getComputedStyle(link).borderTopWidth==='3px' &&
+                    getComputedStyle(helper).filter.includes('drop-shadow') &&
+                    document.querySelector('#office-zoom-value').value==='100%' &&
+                    document.querySelector('#settings-feedback').textContent==='已保存';
+            })()
+            """)
+        _ = try await view.evaluateJavaScript("""
+            (() => {
+                const now = new Date(Date.now()+5500).toISOString();
+                const [root,helper] = window.skinFixture.threads;
+                const neighbor = {id:'skin-neighbor',root_id:'skin-neighbor',title:'邻组',status:'running',last_activity:now};
+                window.officeSetSnapshot({...window.skinFixture,collected_at:now,sidebar:{source_status:'ok',sections:[]},
+                    threads:[{...root,last_activity:now},helper,neighbor,
+                        {...helper,id:'neighbor-child',root_id:neighbor.id,parent_id:neighbor.id}]},null,{});
+            })()
+            """)
+        try await expect("Two open section workstations fit full-size helpers and distinct links", panel, view, """
+            (() => {
+                const links = [...document.querySelectorAll('.agent-link')];
+                const skin = id => document.querySelector('.robot-skins [data-robot-id='+id+']');
+                const longSide = node => Math.max(node.offsetWidth,node.offsetHeight);
+                return links.length===2 && links.every(link => {
+                    const root = skin(link.dataset.owner), helper = skin(link.dataset.agent);
+                    return !!root && !!helper && parseFloat(link.style.width)>=14 &&
+                        Math.abs(longSide(helper)/longSide(root)-.67/1.12)<.02 &&
+                        link.hasAttribute('data-selected')===(link.dataset.owner==='skin-root');
+                });
+            })()
+            """)
+        _ = try await view.evaluateJavaScript("""
+            (() => {
+                const now = new Date(Date.now()+6000).toISOString();
+                const [root,helper] = window.skinFixture.threads;
+                const neighbors = ['skin-neighbor','crowd-0','crowd-1'].map(id => ({id,root_id:id,
+                    title:'相邻工位',status:'running',last_activity:now}));
+                window.officeSetSnapshot({...window.skinFixture,collected_at:now,sidebar:{source_status:'ok',sections:[]},
+                    threads:[{...root,last_activity:now},...neighbors,{...helper,status:'waiting'},
+                        {...helper,id:'skin-child-2',status:'waiting'}]},null,{});
+            })()
+            """)
+        try await expect("Crowded skin workstations keep waiting agents visible in the compact badge", panel, view, """
+            (() => {
+                const root = document.querySelector('.chat-marker[data-thread-id=skin-root]');
+                const links = [...document.querySelectorAll('.agent-link[data-owner=skin-root]')];
+                return root?.getAttribute('aria-label').includes('2 个等你确认') && links.length<2 &&
+                    links.every(link => parseFloat(link.style.width)>=14) &&
+                    !!root.querySelector('.agent-node[data-status=waiting]');
+            })()
+            """)
         try FileManager.default.removeItem(at: collection)
         try greenPNG.write(to: legacy)
         let restarted = OfficeApplication(sceneURL: scene, codexHome: home.path, configFile: config.path)

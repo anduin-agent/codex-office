@@ -29,9 +29,10 @@ actor OfficeActivityCollector {
         activity = CodexActivity(home: home, settings: settings)
     }
 
-    func snapshot() throws -> Data {
+    func snapshot() throws -> (scene: Data, alerts: OfficeActivityAlerts) {
         try Task.checkCancellation()
-        return try JSONSerialization.data(withJSONObject: activity.scan())
+        let scene = try JSONSerialization.data(withJSONObject: activity.scan())
+        return (scene, activity.alerts)
     }
 
     func projectDirectories() -> [[String: String]] {

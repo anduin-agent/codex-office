@@ -60,6 +60,9 @@ struct ActivityRollout {
     private(set) var turnKey: String?
     private(set) var status = "idle"
     private(set) var terminal: Date?
+    private(set) var lastCompletion: (turn: String, date: Date)?
+    private var inputRequests = ActivityInputRequests()
+    var inputQuestions: [OfficeInputQuestion] { inputRequests.questions }
     private(set) var tokenTotal: Int64?
     private var tokenAt: Date?
     private(set) var edits: [String: (date: Date, locations: Set<String>)] = [:]
@@ -129,7 +132,8 @@ struct ActivityRollout {
     }
 
     private mutating func acceptLine(_ line: Data, path: URL) {
-        guard activityMarkers.contains(where: { line.range(of: $0) != nil }),
+        guard activityMarkers.contains(where: { line.range(of: $0) != nil }) ||
+              (status == "running" && inputRequests.mayContainRequest(line)),
               let row = (try? JSONSerialization.jsonObject(with: line)) as? OfficeJSON,
               let payload = row["payload"] as? OfficeJSON else { return }
         let envelope = row["type"] as? String
@@ -155,6 +159,10 @@ struct ActivityRollout {
             last = created
             return
         }
+        if envelope == "response_item", status == "running", let turn, identity != nil {
+            inputRequests.accept(payload, turn: turn)
+            return
+        }
         guard envelope == "event_msg", let identity, let stamp = officeTimestamp(row["timestamp"]),
               stamp >= (created ?? stamp), let kind = payload["type"] as? String else { return }
         let eventTurn = payload["turn_id"] as? String
@@ -170,6 +178,9 @@ struct ActivityRollout {
             } else if (eventTurn == turn && status == "running") || turn == nil {
                 status = kind == "task_complete" ? "completed" : "interrupted"
                 terminal = stamp
+                if kind == "task_complete", stamp >= (lastCompletion?.date ?? stamp) {
+                    lastCompletion = (eventTurn, stamp)
+                }
             } else {
                 return
             }
@@ -177,6 +188,7 @@ struct ActivityRollout {
                 turn = eventTurn
                 turnKey = officeDigest(eventTurn, length: 32)
             }
+            inputRequests = ActivityInputRequests()
             last = max(stamp, last ?? stamp)
         } else if kind == "token_count" {
             if status == "running" { last = max(stamp, last ?? stamp) }

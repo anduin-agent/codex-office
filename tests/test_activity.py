@@ -64,6 +64,62 @@ class CodexActivityTests(unittest.TestCase):
     def scan(self, elapsed=0):
         return self.probe.request("snapshot", now=self.now.timestamp() + elapsed, attention=self.attention)
 
+    def alerts(self):
+        return self.probe.request("alerts", now=self.now.timestamp() + 20)
+
+    def test_alerts_use_desktop_unread_state_and_keep_latest_completion_during_a_new_turn(self):
+        path = self.start(self.owner, self.a, self.turn)
+        child = str(UUID(int=2))
+        child_path = self.start(child, self.a, "child-turn", parent_thread_id=self.owner)
+        self.write(child_path, self.record("event_msg", 2, type="task_complete", turn_id="child-turn"))
+        self.write(path, self.record("event_msg", 2, type="task_complete", turn_id=self.turn),
+                   self.record("event_msg", 3, type="task_started", turn_id="turn-after"))
+        key = "electron-thread-read-state-v1"
+        host = "local:" + sha256(b'["local","local",null]').hexdigest()
+        payload = {"version": 1, "unreadByIdentity": {"identity": {host: [self.owner], "remote": [child]}}}
+        (self.home / ".codex-global-state.json").write_text(json.dumps({key: payload}))
+        first = self.alerts()
+        self.assertEqual(first["completed"], [{"id": self.owner, "turn": self.turn}])
+        self.assertEqual(first["unread"], [self.owner])
+
+        with sqlite3.connect(self.home / ".codex-global-state.sqlite") as db:
+            db.execute("CREATE TABLE settings (scope TEXT,key TEXT,value TEXT,PRIMARY KEY(scope,key))")
+            self.assertIsNone(self.alerts()["unread"])
+            payload["unreadByIdentity"]["identity"][host] = []
+            db.execute("INSERT INTO settings VALUES ('global',?,?)", (key, json.dumps(payload)))
+        self.assertEqual(self.alerts()["unread"], [])
+        self.write(path, self.record("event_msg", 4, type="task_complete", turn_id="turn-after"))
+        self.assertEqual(self.alerts()["completed"], [{"id": self.owner, "turn": "turn-after"}])
+
+    def test_async_choices_require_accepted_tool_output_and_clear_with_matching_reply(self):
+        path = self.start(self.owner, self.a, self.turn)
+        metadata = {"turn_id": self.turn}
+        questions = [{"title": "How many rows?", "options": ["One", "Two", "Three"]},
+                     {"title": "How to sort?", "options": ["Newest", "Oldest"]}]
+        self.write(path, self.record("response_item", 2, type="function_call", name="request_user_input_async",
+                                    call_id="call-real", id="separate-model-id", arguments=json.dumps({"questions": questions}),
+                                    internal_chat_message_metadata_passthrough=metadata))
+        self.assertEqual(self.alerts()["waiting"], [])
+        self.write(path,
+                   self.record("response_item", 3, type="function_call_output", call_id="call-real", output='{"accepted":true}',
+                               internal_chat_message_metadata_passthrough={"turn_id": "stale"}),
+                   self.record("response_item", 4, type="function_call_output", call_id="call-other", output='{"accepted":true}',
+                               internal_chat_message_metadata_passthrough=metadata))
+        self.assertEqual(self.alerts()["waiting"], [])
+        self.write(path, self.record("response_item", 5, type="function_call_output", call_id="call-real", output='{"accepted":true}',
+                                    internal_chat_message_metadata_passthrough=metadata))
+        self.assertEqual(self.alerts()["waiting"], [{"id": self.owner, "root": self.owner, "questions": questions}])
+        self.assertNotIn(questions[0]["title"], json.dumps(self.scan(20)))
+        reply = {"questionItemId": json.dumps(["request_user_input_async", "call-real", 0]), "answer": "Two"}
+        text = "<send_user_message_question_reply>\n" + json.dumps([reply]) + "\n</send_user_message_question_reply>\n"
+        self.write(path, self.record("response_item", 6, type="message", role="user",
+                                    content=[{"type": "input_text", "text": text}],
+                                    internal_chat_message_metadata_passthrough=metadata))
+        self.assertEqual(self.alerts()["waiting"][0]["questions"], questions[1:])
+        self.write(path, self.record("event_msg", 7, type="turn_aborted", turn_id=self.turn))
+        self.assertEqual(self.alerts()["waiting"], [])
+        self.assertEqual(self.alerts()["completed"], [])
+
     def sidebar(self, *rows):
         con = sqlite3.connect(self.home / "state_5.sqlite")
         try:

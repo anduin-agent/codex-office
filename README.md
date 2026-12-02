@@ -27,6 +27,7 @@ Use these steps if macOS says it can't verify the developer or check the app for
 - **See what needs you.** Running chats have animated workstations. When Codex Desktop reports a pending approval or question, the robot stops typing, looks up, and shows a waiting label. Double-click its workstation to open the chat.
 - **Browse office floors.** Codex Projects and custom sidebar sections get their own floors. Click a section to jump to its floor. The default view fits three floors when the screen has room, with scrolling for the rest. The zoom controls show the current percentage and save your setting.
 - **Read the menu bar at a glance.** It shows the running chat count, or the waiting count when someone needs a response. Choose one metric to show alongside it: today's tokens, tokens per minute, or remaining plan quota. The robot's pace follows the last minute of usage.
+- **Catch up on unread results and questions.** New unread completions appear together in a panel below the menu bar. The first click on the status item collapses the panel. Subsequent clicks open or close the office as usual. If there are pending items, reopen the panel from **Show Notifications** in the context menu. Questions and options are shown as read-only reminders. Click **Open Codex Chat** to respond in the original chat. The blue unread dot follows the Codex sidebar.
 - **Follow cross-project work.** Set a coordination section to see successful dispatches detected in local Codex logs. You can also choose the chats yourself and record their acknowledgments. Manual recording saves the relationship locally and does not start a Codex task.
 - **See CI and deployments.** Open **CI / Deployments** and choose a GitHub repository. **Latest CI** pairs workflow progress with Vercel deployments for the same commit. When none match, it labels the latest frontend deployment with its own commit and time. Expand **Run history and job details** to inspect older jobs while the summary follows the latest run.
 
@@ -65,7 +66,7 @@ open "build/Codex Office.app"
 
 To build for a specific chip, pass `OFFICE_ARCH=arm64` (Apple silicon) or `OFFICE_ARCH=x86_64` (Intel) to `make mac-office`. Each build writes to `build/Codex Office.app`.
 
-To enable **Check for Updates** in a release build, set `OFFICE_RELEASE_REPO=owner/repo` and publish a stable GitHub release with a version tag such as `v0.3.1`.
+To enable **Check for Updates** in a release build, set `OFFICE_RELEASE_REPO=owner/repo` and publish a stable GitHub release with a version tag such as `v0.4.0`.
 
 The collector uses `CODEX_HOME` when it is set and otherwise reads `~/.codex`. You can also point an instance at another Codex directory.
 

@@ -115,6 +115,9 @@
     .annotations, .packets, .agent-links, .idle-floors, .floor-focus, .robot-skins { pointer-events: none; }
     .robot-skins { z-index: 0; overflow: hidden; }
     .robot-skins img { position: absolute; transform: translate(-50%, -50%); }
+    .robot-skins img[data-selected] { filter: drop-shadow(0 0 3px var(--accent)) drop-shadow(0 0 2px var(--panel)); }
+    .agent-links { z-index: 1; }
+    .annotations { z-index: 2; }
     .floor-focus { background: var(--accent); opacity: .13; }
     .marker {
       position: absolute; margin: 0; padding: 3px 5px; white-space: nowrap;
@@ -188,8 +191,10 @@
     .agent-link {
       position: absolute; height: 2px; transform-origin: left center;
       border-top: 2px dashed currentColor; color: var(--incoming);
+      filter: drop-shadow(0 0 1px var(--panel)) drop-shadow(0 0 1px var(--panel));
     }
     .agent-link[data-status="waiting"] { border-top-style: solid; color: var(--amber); }
+    .agent-link[data-selected] { z-index: 1; border-top-width: 3px; }
     @media (prefers-reduced-motion: no-preference) {
       .stage[data-visible="true"] .agent-flow[data-running="true"]::after {
         content: ""; position: absolute; z-index: 1; width: 3px; height: 3px;
@@ -531,10 +536,10 @@
     <canvas id="webgl" aria-hidden="true"></canvas>
     <canvas id="fallback" aria-hidden="true" hidden></canvas>
     <div class="floor-focus" aria-hidden="true" hidden></div>
-    <div class="agent-links" aria-hidden="true"></div>
     <div class="robot-skins" aria-hidden="true"></div>
     <div class="packets" aria-hidden="true"></div>
     <div class="idle-floors" aria-hidden="true"></div>
+    <div class="agent-links" aria-hidden="true"></div>
     <div class="annotations"></div>
   </main>
   </div>
@@ -1075,6 +1080,8 @@
   const SECTION_FLOOR_WIDTH = 12.4;
   const SECTION_MAX_HELPERS = 10;
   const SECTION_HELPER_SCALES = [1,.9,.8];
+  const AGENT_SKIN_SCALES = [1,.86,.72];
+  const AGENT_SKIN_LINK_GAP = 14;
 
   function seatedRobot(outfit, headset, simplified, helper=false, scale=1) {
     const look=helper ? agentLook : robotLook;
@@ -2009,40 +2016,43 @@
 
   function arrangeAgentRobots() {
     layout.agents = [];
+    const occupiedSkins = robotSkinCount ? new Map(layout.roles.map(role => [role,robotSkinEnvelope(role)])) : null;
     if (layout.sectionMode) {
       for (const floor of layout.floors) {
         const roles = layout.roles.filter(role => role.y===floor.y);
-        arrangeSectionAgents(roles,floor.y===layout.hubY);
+        arrangeSectionAgents(roles,floor.y===layout.hubY,occupiedSkins);
         if (roles.some(role => role.atHub && state.agents.has(role.thread.id))) {
-          arrangeFloorAgents(roles,floor.y,true);
+          arrangeFloorAgents(roles,occupiedSkins,floor.y,true);
         }
       }
-    } else arrangeFloorAgents(layout.roles);
+    } else arrangeFloorAgents(layout.roles,occupiedSkins);
     agentSides = new Map(layout.agents.map(({thread,slot}) => [thread.id,slot]));
   }
 
-  function sectionAgentSlots(parent,scale) {
+  function sectionAgentSlots(parent,scale,withSkins) {
     const half = parent.width/2-.70*AGENT_SIZE*scale;
     const sideStep = 1.08*scale;
-    const firstSide = .67*SECTION_DESK_SCALE+.69*AGENT_SIZE*scale;
+    const firstSide = withSkins ? 1.9 : .67*SECTION_DESK_SCALE+.69*AGENT_SIZE*scale;
     const slots = [];
     // Use the open sides at full size, then fill the row behind the main desk.
     for (let distance=firstSide; distance<=half; distance+=sideStep) {
       slots.push({x:parent.x+distance,z:parent.z},{x:parent.x-distance,z:parent.z});
+      // A second skin on the same side would put its link across the nearer skin.
+      if (withSkins) break;
     }
     const rearCount = 1+Math.floor(2*half/sideStep);
     for (let index=0; index<rearCount; index++) {
       const offset = (index-(rearCount-1)/2)*sideStep;
-      slots.push({x:parent.x+offset,z:-1.66});
+      slots.push({x:parent.x+offset,z:withSkins ? -2.08 : -1.66});
     }
     return slots;
   }
 
-  function arrangeSectionAgents(roles,hasHub) {
+  function arrangeSectionAgents(roles,hasHub,occupiedSkins) {
     if (view.scale<18) return;
     const teams = roles.filter(role => !role.atHub && state.agents.has(role.thread.id)).map(parent => {
       const threads = state.agents.get(parent.thread.id);
-      const placements = SECTION_HELPER_SCALES.map(scale => ({scale,slots:sectionAgentSlots(parent,scale)}));
+      const placements = SECTION_HELPER_SCALES.map(scale => ({scale,slots:sectionAgentSlots(parent,scale,Boolean(occupiedSkins))}));
       const capacity = Math.min(threads.length,Math.max(...placements.map(({slots}) => slots.length)));
       return {parent,threads,placements,capacity};
     });
@@ -2058,13 +2068,17 @@
     for (const {parent,threads,placements,count=0} of teams) {
       if (!count) continue;
       const {scale,slots} = placements.find(({slots}) => slots.length>=count);
-      for (const [index,{x,z}] of slots.slice(0,count).entries()) {
-        layout.agents.push({thread:threads[index],parent,side:x<parent.x ? -1 : 1,slot:index,x,y:parent.y,z,scale});
+      let placed = 0;
+      for (const [slot,{x,z}] of slots.entries()) {
+        const role = {thread:threads[placed],parent,side:x<parent.x ? -1 : 1,slot,x,y:parent.y,z,scale};
+        if (!fitAgentSkin(role,occupiedSkins)) continue;
+        layout.agents.push(role);
+        if (++placed===count) break;
       }
     }
   }
 
-  function arrangeFloorAgents(roles,y,hubOnly=false) {
+  function arrangeFloorAgents(roles,occupiedSkins,y,hubOnly=false) {
     const existing = hubOnly ? layout.agents.filter(role => role.y===y) : [];
     const budget = Math.min(10,Math.floor(view.width/64))-roles.length-existing.length;
     if (view.scale<28 || budget<=0) return;
@@ -2096,7 +2110,7 @@
         for (const slot of slots) {
           const side = slot;
           const {y,z} = parent;
-          const x = parent.x+side*1.42;
+          const x = parent.x+side*(occupiedSkins ? 1.76 : 1.42);
           // An empty neighboring project area isn't part of this team's workspace.
           if (parent.seat?.project && !parent.atHub) {
             const roomX = ROOM_X[parent.seat.room % PROJECT_ROOMS];
@@ -2106,8 +2120,10 @@
             1.20*AGENT_SIZE,1.22*AGENT_SIZE,1.29*AGENT_SIZE);
           if (Math.abs(x)+.60*AGENT_SIZE>6.56 || left<8 || top<8 || right>view.width-8 || bottom>view.height-8) continue;
           if (occupied.some(([l,t,r,b]) => left<r+2 && right>l-2 && top<b+2 && bottom>t-2)) continue;
+          const role = {thread,parent,side,slot,x,y,z};
+          if (!fitAgentSkin(role,occupiedSkins)) continue;
           occupied.push([left,top,right,bottom]);
-          layout.agents.push({thread,parent,side,slot,x,y,z});
+          layout.agents.push(role);
           break;
         }
         if (layout.agents.length>=limit) break;
@@ -2259,8 +2275,37 @@
     const scale = workstationScale(role)*(role.parent ? AGENT_SIZE : 1);
     const [x,y,depth] = project([role.x,role.y+(.74+.09*lift)*scale,role.z+.06*scale]);
     const {width,height} = skin ?? {width:1,height:1};
-    const fit = 1.13*scale*view.scale/Math.max(width,height);
+    const fit = 1.632*scale*(role.skinScale ?? 1)*view.scale/Math.max(width,height);
     return {x,y,depth,width:width*fit,height:height*fit};
+  }
+
+  function robotSkinEnvelope(role) {
+    // Reserve space for a square skin across the entire waiting lift, independent of the current image.
+    const base = robotSkinBox(role,0);
+    const raised = robotSkinBox(role,1);
+    return {x:base.x,y:(base.y+raised.y)/2,width:base.width,height:base.height+base.y-raised.y};
+  }
+
+  function skinBoxGap(a,b) {
+    const horizontal = Math.max(0,Math.abs(a.x-b.x)-(a.width+b.width)/2);
+    const vertical = Math.max(0,Math.abs(a.y-b.y)-(a.height+b.height)/2);
+    return Math.hypot(horizontal,vertical);
+  }
+
+  function fitAgentSkin(role,occupiedSkins) {
+    if (!occupiedSkins) return true;
+    const parent = occupiedSkins.get(role.parent);
+    for (const scale of AGENT_SKIN_SCALES) {
+      role.skinScale = scale;
+      const box = robotSkinEnvelope(role);
+      if (box.x-box.width/2<8 || box.x+box.width/2>view.width-8 ||
+          box.y-box.height/2<8 || box.y+box.height/2>view.height-8 ||
+          skinBoxGap(parent,box)<AGENT_SKIN_LINK_GAP) continue;
+      if ([...occupiedSkins].some(([other,bounds]) => other.y===role.y && skinBoxGap(bounds,box)<3)) continue;
+      occupiedSkins.set(role,box);
+      return true;
+    }
+    return false;
   }
 
   function drawRobotSkin(role, lift, skin) {
@@ -2275,12 +2320,17 @@
     }
     const source = skinSource(skin);
     if (image.src!==source) image.src = source;
-    const {x,y,depth,width,height} = robotSkinBox(role,lift,skin);
+    const box = robotSkinBox(role,lift,skin);
+    const {x,y,depth,width,height} = box;
     image.style.left = x+'px';
     image.style.top = y+'px';
     image.style.width = width+'px';
     image.style.height = height+'px';
     image.style.zIndex = Math.round(depth*1000);
+    if (role.parent) image.dataset.owner = role.parent.thread.id;
+    else delete image.dataset.owner;
+    image.toggleAttribute('data-selected',image.dataset.owner===state.selected);
+    return box;
   }
 
   function clearRobotSkinNodes() {
@@ -2326,15 +2376,17 @@
       view.width,view.viewportWidth,view.viewportHeight,view.scale,view.floor,view.ratio,
       scene.scrollLeft,scene.scrollTop,geometry.key,dark.matches,Boolean(renderer),
       layout.collaboration?.coordinator_id,[...layout.flashingProjects],
-      roles.map(role => role.thread.status),agents.map(({thread,x,y,z,scale}) => [thread.id,thread.status,x,y,z,scale]),frame,lifts
+      roles.map(role => role.thread.status),
+      agents.map(({thread,parent,x,y,z,scale,skinScale}) => [thread.id,thread.status,parent.thread.id,x,y,z,scale,skinScale]),frame,lifts
     ]);
     if (paintKey===key && !skinChanged) return;
     paintKey = key;
     const parts = [{model:geometry.office}];
     const withDesks = desksVisible();
+    const skinBoxes = new Map();
     const addRobot = (role,lift) => {
       const skin = skins.get(role.thread.id);
-      if (skin) drawRobotSkin(role,lift,skin);
+      if (skin) skinBoxes.set(role.thread.id,drawRobotSkin(role,lift,skin));
       else parts.push(...robotParts(role,frame,lift));
     };
     for (const floor of layout.floors) {
@@ -2368,7 +2420,7 @@
     }
     if (renderer) renderer.paint(parts);
     else drawFallback(parts);
-    if (skinChanged && !withDesks) drawAgentLinks();
+    drawAgentLinks(agents,skinBoxes);
   }
 
   function locate(node,point,maxWidth) {
@@ -2421,33 +2473,31 @@
     node.append(team);
   }
 
-  function agentLinkPoints(role) {
+  function agentLinkPoints(role,skinBoxes) {
     const {parent,side,x,y,z} = role;
-    if (desksVisible()) {
-      const scale = workstationScale(parent);
-      const helperScale = workstationScale(role);
-      return [
-        project([parent.x+side*.49*scale,y+.57*scale,parent.z+.64*scale]),
-        project([x-side*.30*helperScale,y+.57*AGENT_SIZE*helperScale,z+.64*AGENT_SIZE*helperScale]),
-      ];
+    const from = skinBoxes.get(parent.thread.id);
+    const to = skinBoxes.get(role.thread.id);
+    if (from && to) {
+      const edge = (start,end) => {
+        const dx = end.x-start.x, dy = end.y-start.y;
+        const fraction = .5/Math.max(Math.abs(dx)/start.width,Math.abs(dy)/start.height);
+        return [start.x+dx*fraction,start.y+dy*fraction];
+      };
+      return [edge(from,to),edge(to,from)];
     }
-    const box = robot => robotSkinBox(robot,Number(robot.thread.status==='waiting'),
-      robotSkinImages.get(robotSkinAssignments.get(robot.thread.id)?.displayedIndex));
-    const from = box(parent), to = box(role);
-    const edge = (start,end) => {
-      const dx = end.x-start.x, dy = end.y-start.y;
-      const fraction = Math.min(.43,.46/Math.hypot(dx/start.width,dy/start.height));
-      return [start.x+dx*fraction,start.y+dy*fraction];
-    };
-    return [edge(from,to),edge(to,from)];
+    const scale = workstationScale(parent);
+    const helperScale = workstationScale(role);
+    return [
+      project([parent.x+side*.49*scale,y+.57*scale,parent.z+.64*scale]),
+      project([x-side*.30*helperScale,y+.57*AGENT_SIZE*helperScale,z+.64*AGENT_SIZE*helperScale]),
+    ];
   }
 
-  function drawAgentLinks() {
-    if (!view) return;
+  function drawAgentLinks(agents,skinBoxes) {
     const active = new Set();
-    for (const role of layout.agents) {
+    for (const role of agents) {
       const {thread,parent} = role;
-      const [[fromX,fromY],[toX,toY]] = agentLinkPoints(role);
+      const [[fromX,fromY],[toX,toY]] = agentLinkPoints(role,skinBoxes);
       const dx = toX-fromX, dy = toY-fromY;
       let link = agentLinkNodes.get(thread.id);
       if (!link) {
@@ -2460,6 +2510,7 @@
       active.add(thread.id);
       link.dataset.status = thread.status;
       link.dataset.owner = parent.thread.id;
+      link.toggleAttribute('data-selected',link.dataset.owner===state.selected);
       link.style.left = fromX+'px';
       link.style.top = fromY+'px';
       link.style.width = Math.hypot(dx,dy)+'px';
@@ -2633,7 +2684,6 @@
     }
     markersKey = key;
     annotations.replaceChildren();
-    drawAgentLinks();
     const displayedAgents = new Set(layout.agents.map(role => role.thread.id));
     const idleIDs = new Set();
     for (const floor of layout.floors) {
@@ -2705,6 +2755,9 @@
     for (const node of annotations.querySelectorAll('[data-thread-id]')) {
       const pressed = String(node.dataset.threadId===state.selected);
       if (node.getAttribute('aria-pressed')!==pressed) node.setAttribute('aria-pressed',pressed);
+    }
+    for (const node of [...agentLinkNodes.values(),...robotSkinNodes.values()]) {
+      node.toggleAttribute('data-selected',node.dataset.owner===state.selected);
     }
   }
 
@@ -3512,7 +3565,6 @@
     if (showSkinDesks===visible) return;
     showSkinDesks = visible;
     updateGeometry();
-    drawAgentLinks();
     paint();
   }
 
@@ -3534,9 +3586,7 @@
       skinPreview.replaceChildren();
       clearRobotSkinNodes();
       if (count) loadRobotSkinImage(0);
-      updateGeometry();
-      drawAgentLinks();
-      paint();
+      refresh();
     }
     skinMessage = status;
     skippedSkins = skipped;

@@ -30,7 +30,7 @@ enum CollectorProbe {
                 let request = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? OfficeJSON ?? [:]
                 let now = (request["now"] as? Double).map(Date.init(timeIntervalSince1970:)) ?? Date()
                 switch request["operation"] as? String {
-                case "snapshot":
+                case "snapshot", "alerts":
                     suppliedStates = (request["attention"] as? [String: OfficeJSON] ?? [:]).compactMapValues { state in
                         guard let owner = state["owner"] as? String, let revision = state["revision"] as? Int,
                               let flags = state["flags"] as? [String] else { return nil }
@@ -39,6 +39,18 @@ enum CollectorProbe {
                     }
                     response = activity.scan(now: now)
                     if request["attention"] != nil { response["polled"] = polled.sorted() }
+                    if request["operation"] as? String == "alerts" {
+                        let alerts = activity.alerts
+                        response = [
+                            "completed": alerts.completions.map { ["id": $0.id, "turn": $0.turn] },
+                            "unread": alerts.unread.map { $0.sorted() } as Any? ?? NSNull(),
+                            "waiting": alerts.waiting.map { chat -> OfficeJSON in
+                                ["id": chat.id, "root": chat.rootID, "questions": chat.questions.map {
+                                    ["title": $0.title, "options": $0.options]
+                                }]
+                            },
+                        ]
+                    }
                 case "tokenUsage":
                     let rates = (request["prices"] as? [String: OfficeJSON] ?? [:]).compactMapValues { values in
                         guard let input = values["input"] as? Double, let cached = values["cached_input"] as? Double,

@@ -143,6 +143,7 @@ final class CodexActivity {
     private var sidebarMemberships: [String: String] = [:]
     private var knownSidebarIDs = Set<String>()
     private var sidebarProjects = OfficeSidebarProjects()
+    private(set) var alerts = OfficeActivityAlerts()
     private(set) var pipelineWorkspaces: [String: String] = [:]
     var pipelineProjectPaths: [String] {
         Set(pipelineWorkspaces.values).union(managedDirectories.compactMap { $0["path"] }).sorted()
@@ -272,6 +273,21 @@ final class CodexActivity {
             namesIDs = ids
             namesAt = now
         }
+        let completions = sources.compactMap { id, source -> OfficeCompletedChat? in
+            guard source.parent == nil, roots[id] == id, let completion = source.lastCompletion else { return nil }
+            return OfficeCompletedChat(id: id, title: activityChatLabel(names[id] ?? [:], id: id, language: language),
+                                       turn: completion.turn, completedAt: completion.date)
+        }.sorted { ($0.completedAt, $0.id) > ($1.completedAt, $1.id) }
+        let questionThreads = active.filter { sources[$0]?.inputQuestions.isEmpty == false }
+        let waiting = pending.union(questionThreads).sorted().map { id in
+            let questions = sources[id]?.inputQuestions ?? []
+            return OfficeWaitingChat(id: id, rootID: roots[id] ?? id,
+                                     title: activityChatLabel(names[id] ?? [:], id: id, language: language),
+                                     isQuestion: !questions.isEmpty || states[id]?.flags.contains("waitingOnUserInput") == true,
+                                     questions: questions)
+        }
+        alerts = OfficeActivityAlerts(completions: completions, waiting: waiting,
+                                      unread: readOfficeUnreadChats(home), hasActivitySource: !activity.unavailable)
         var locations = Set(sources.values.compactMap(\.workspace))
         locations.formUnion(linkedWorkspaces.values)
         for source in sources.values {

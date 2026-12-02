@@ -73,6 +73,68 @@ private func stateDatabases(in home: URL) -> [URL] {
     }
 }
 
+/// Read the same saved state used by the desktop sidebar for local chats.
+func readOfficeUnreadChats(_ home: URL) -> Set<String>? {
+    let path = home.appendingPathComponent(".codex-global-state.sqlite")
+    let key = "electron-thread-read-state-v1"
+    let ownerKey = "electron-renderer-content-owner"
+    let state: OfficeJSON
+    let owner: String?
+    if FileManager.default.fileExists(atPath: path.path) {
+        do {
+            let database = try ActivityDatabase(path)
+            var values: [String: String] = [:]
+            try database.rows("SELECT key,value FROM settings WHERE scope=? AND key IN (?,?)", ["global", key, ownerKey]) {
+                if let name = databaseText($0, 0) { values[name] = databaseText($0, 1) }
+            }
+            owner = values[ownerKey].flatMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8), options: .fragmentsAllowed)) as? String }
+            if owner == "signed-out" { return [] }
+            guard let value = values[key],
+                  let document = (try? JSONSerialization.jsonObject(with: Data(value.utf8))) as? OfficeJSON
+            else { return nil }
+            state = document
+        } catch {
+            return nil
+        }
+    } else {
+        let legacy = home.appendingPathComponent(".codex-global-state.json")
+        guard let data = try? Data(contentsOf: legacy),
+              let document = (try? JSONSerialization.jsonObject(with: data)) as? OfficeJSON,
+              let saved = document[key] as? OfficeJSON else { return nil }
+        state = saved
+        owner = document[ownerKey] as? String
+    }
+    if owner == "signed-out" { return [] }
+    guard state["version"] as? Int == 1,
+          let identities = state["unreadByIdentity"] as? OfficeJSON else { return nil }
+    if identities.isEmpty { return [] }
+    let identity = identities.count == 1 ? identities.keys.first : unreadIdentity(in: home, owner: owner)
+    guard let identity, identity != "signed-out", let hosts = identities[identity] as? OfficeJSON else { return nil }
+    let local = "local:" + officeDigest(#"["local","local",null]"#, length: 64)
+    guard let data = hosts[local] else { return [] }
+    guard let entries = data as? [String] else { return nil }
+    return Set(entries.compactMap(officeThreadID))
+}
+
+private func unreadIdentity(in home: URL, owner: String?) -> String? {
+    let path = home.appendingPathComponent("sqlite/codex.db")
+    guard let owner, let database = try? ActivityDatabase(path) else { return nil }
+    var identity: String?
+    do {
+        try database.rows("SELECT DISTINCT account_id,user_id FROM active_chat_turns") { row in
+            guard let account = databaseText(row, 0), let user = databaseText(row, 1),
+                  let ownerData = try? JSONSerialization.data(withJSONObject: [user, account], options: .withoutEscapingSlashes),
+                  officeDigest(String(decoding: ownerData, as: UTF8.self), length: 64) == owner,
+                  let identityData = try? JSONSerialization.data(withJSONObject: ["chatgpt", account, user], options: .withoutEscapingSlashes)
+            else { return }
+            identity = officeDigest(String(decoding: identityData, as: UTF8.self), length: 64)
+        }
+    } catch {
+        return nil
+    }
+    return identity
+}
+
 private func batches(_ ids: Set<String>, read: ([String], String) throws -> Void) rethrows {
     let ids = ids.sorted()
     for start in stride(from: 0, to: ids.count, by: 300) {

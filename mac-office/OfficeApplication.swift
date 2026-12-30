@@ -432,8 +432,8 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
                 : language.text("活动数据不可用", "Activity unavailable")
         }
         activityItem.title = status
-        let displayedUsage = menuBarMetric == .planRemaining
-            ? usage.map { TokenUsageSnapshot(payload: usagePayload($0.payload)) } : usage
+        let quotaUsage = usage.map { TokenUsageSnapshot(payload: usagePayload($0.payload)) }
+        let displayedUsage = menuBarMetric == .planRemaining ? quotaUsage : usage
         let metricStatus = displayedUsage?.description(for: menuBarMetric, language: language) ?? (usageLoaded
             ? language.text("用量不可用", "Usage unavailable")
             : language.text("正在读取 token 用量", "Loading token usage"))
@@ -442,7 +442,8 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
             ? language.text("等你确认 \(waiting)", "\(waiting) Waiting")
             : (count.map(String.init) ?? "—") + language.text(" 进行中", " Active")
         let metricLabel = displayedUsage?.title(for: menuBarMetric, language: language) ?? "—"
-        let title = countLabel + " · " + metricLabel
+        let resetCountdown = quotaUsage?.resetCountdown(language: language)
+        let title = [countLabel, metricLabel, resetCountdown?.compact].compactMap { $0 }.joined(separator: " · ")
         let button = statusItem?.button
         if statusTitle != title {
             if let button {
@@ -457,7 +458,8 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
         let unread = alertInbox.display.completions.count
         unreadDot?.isHidden = unread == 0
         let unreadLabel = unread == 0 ? "" : language.text(" · \(unread) 个未读结果", " · \(unread) unread results")
-        let description = "Codex Office · \(metricStatus) · \(status)" + unreadLabel
+        let resetStatus = resetCountdown.map { language.text("额度重置倒计时 \($0.localized)", "Quota resets in \($0.localized)") }
+        let description = ["Codex Office", metricStatus, resetStatus, status].compactMap { $0 }.joined(separator: " · ") + unreadLabel
         button?.toolTip = description
         button?.setAccessibilityLabel(description)
         alertsItem.isHidden = alertInbox.display.isEmpty
@@ -782,7 +784,8 @@ final class OfficeApplication: NSObject, NSApplicationDelegate, NSWindowDelegate
         let viewingUsage = showingUsage && windowVisible
         #endif
         let uptime = ProcessInfo.processInfo.systemUptime
-        guard liveQuotaEnabled, viewingUsage || menuBarMetric == .planRemaining,
+        let menuNeedsLiveQuota = menuBarMetric == .tokenSpeed || menuBarMetric == .planRemaining
+        guard liveQuotaEnabled, viewingUsage || menuNeedsLiveQuota,
               liveQuotaTask == nil, uptime >= nextLiveQuotaRead else { return }
         #if OFFICE_UI_TEST
         guard executable != nil else { return }
@@ -1444,7 +1447,8 @@ extension OfficeApplication {
         _ = try await usageCollector.snapshot(refreshPrices: false)
     }
 
-    func refreshOffscreenUsage() async {
+    func refreshOffscreenUsage(liveQuotaReadDue: Bool = false) async {
+        if liveQuotaReadDue { nextLiveQuotaRead = 0 }
         await refreshUsage()
     }
 

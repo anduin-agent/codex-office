@@ -81,6 +81,7 @@ enum OfficeUITest {
                 try checkToolbarLayout()
                 try checkAlerts()
                 try checkReleaseVersions()
+                try checkMenuBarResetCountdown()
                 try await checkToolbar(panel, view)
                 try await checkPlusQuota(office, panel, view, home: home)
                 try await checkAgentTeam(panel, view)
@@ -323,6 +324,33 @@ enum OfficeUITest {
         }
         var opened: String?
         let panel = OfficeAlertsWindow { opened = $0 }
+        let fallback = OfficeAlertsWindow(preferLiquidGlass: false) { _ in }
+        if #available(macOS 26.0, *) {
+            guard let glass = panel.materialView as? NSGlassEffectView, glass.style == .clear,
+                  glass.cornerRadius == 19, glass.contentView?.appearance?.name == .darkAqua,
+                  let highlight = glass.contentView?.subviews.first as? OfficeAlertGlassHighlight,
+                  highlight.hitTest(.zero) == nil,
+                  highlight.trackingAreas.contains(where: { $0.options.contains([.activeAlways, .mouseMoved]) }) else {
+                throw Failure("The menu bar reminder must embed its content in rounded Liquid Glass")
+            }
+        } else if !(panel.materialView is NSVisualEffectView) {
+            throw Failure("The menu bar reminder is missing its native fallback material")
+        }
+        guard let frost = fallback.materialView as? NSVisualEffectView,
+              frost.material == .popover, frost.blendingMode == .behindWindow, frost.state == .active else {
+            throw Failure("The menu bar reminder must blur the area behind the window on older macOS")
+        }
+        for reminder in [panel, fallback] {
+            guard let surface = reminder.hostWindow.contentView else {
+                throw Failure("The menu bar reminder is missing its surface")
+            }
+            surface.frame.size = NSSize(width: 320, height: 180)
+            surface.layoutSubtreeIfNeeded()
+            guard surface.bounds.width > 0, surface.bounds.height > 0,
+                  reminder.materialView.frame == surface.bounds, !reminder.hostWindow.isVisible else {
+                throw Failure("The material must fill the offscreen reminder")
+            }
+        }
         panel.update(inbox.display, language: .english)
         let content = panel.offscreenDocument(width: 320)
         let labels = content.subviews.compactMap { $0 as? NSTextField }
@@ -1040,6 +1068,30 @@ enum OfficeUITest {
             """)
     }
 
+    private static func checkMenuBarResetCountdown() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        for (remaining, compact, chinese, english) in [
+            (187_620.0, "2d4h", "2天4小时", "2d 4h"),
+            (86_400, "1d0h", "1天0小时", "1d 0h"),
+            (86_399, "23h59m", "23小时59分", "23h 59m"),
+            (59, "0h0m", "0小时0分", "0h 0m"),
+        ] {
+            let usage = TokenUsageSnapshot(payload: ["quota": ["resets_at": officeISODate(now + remaining)]])
+            let chineseCountdown = usage.resetCountdown(language: .simplifiedChinese, now: now)
+            let englishCountdown = usage.resetCountdown(language: .english, now: now)
+            guard chineseCountdown?.compact == compact, chineseCountdown?.localized == chinese,
+                  englishCountdown?.compact == compact, englishCountdown?.localized == english else {
+                throw Failure("The menu bar formatted \(remaining) seconds incorrectly")
+            }
+        }
+        for reset in [officeISODate(now), NSNull()] as [Any] {
+            let usage = TokenUsageSnapshot(payload: ["quota": ["resets_at": reset]])
+            guard usage.resetCountdown(language: .simplifiedChinese, now: now) == nil else {
+                throw Failure("The menu bar showed an expired or unknown reset")
+            }
+        }
+    }
+
     @MainActor
     private static func checkPlusQuota(_ office: OfficeApplication, _ panel: NSPanel, _ view: WKWebView,
                                        home: URL) async throws {
@@ -1048,7 +1100,7 @@ enum OfficeUITest {
         let now = Date()
         let formatter = ISO8601DateFormatter()
         let weekly: [String: Int] = ["window_minutes": 10_080, "used_percent": 55,
-                                     "resets_at": Int(now.timeIntervalSince1970) + 3_600]
+                                     "resets_at": Int(now.timeIntervalSince1970) + 189_000]
         func writeQuota(_ short: OfficeJSON?, at time: Date) throws {
             let limits: OfficeJSON = ["limit_id": "codex", "plan_type": "plus",
                                       "primary": short as Any? ?? weekly,
@@ -1067,8 +1119,8 @@ enum OfficeUITest {
                         "resets_at": Int(now.timeIntervalSince1970) + 1_800], at: now.addingTimeInterval(-90))
         office.offscreenUsageScope = .menu
         await office.refreshOffscreenUsage()
-        guard office.offscreenMenuBar.title.hasSuffix("0/min") else {
-            throw Failure("Background usage did not update the menu bar rate")
+        guard office.offscreenMenuBar.title.hasSuffix("0/min · 2d4h") else {
+            throw Failure("Background usage did not update the menu bar rate and weekly reset countdown")
         }
         office.offscreenUsageScope = .full
         await office.refreshOffscreenUsage()
@@ -1141,11 +1193,12 @@ enum OfficeUITest {
                     'account': {'type': 'chatgpt', 'planType': 'plus'},
                     'workspaceRouting': {'chatgptAccountId': account}}
             elif method == 'account/rateLimits/read':
-                if mode not in ('live', 'mixed'):
+                if mode not in ('live', 'mixed', 'background'):
                     print(json.dumps({'id':request['id'], 'error':{'code':-32603}}), flush=True)
                     continue
+                reset_offset = 7230 if mode == 'background' else 3630
                 limits = {'planType': 'plus', 'primary': {'usedPercent': 70, 'windowDurationMins': 10080,
-                          'resetsAt': now + 3600}, 'secondary': {'usedPercent': 16, 'windowDurationMins': 300}}
+                          'resetsAt': now + reset_offset}, 'secondary': {'usedPercent': 16, 'windowDurationMins': 300}}
                 if mode == 'mixed':
                     limits.pop('primary')
                 result = {'accountId': account, 'rateLimitsByLimitId': {'codex': limits}}
@@ -1170,6 +1223,27 @@ enum OfficeUITest {
         guard FileManager.default.fileExists(atPath: invoked.path) else {
             throw Failure("The live quota source was not invoked automatically")
         }
+        guard office.offscreenMenuBar.title.hasSuffix(" · 1h0m") else {
+            throw Failure("The menu bar countdown did not adopt the live quota reset time")
+        }
+
+        _ = try await view.evaluateJavaScript("document.querySelector('#show-office').click()")
+        try await expect("The Usage page is closed", panel, view, "document.querySelector('#usage-panel').hidden")
+        try "background".write(to: outcome, atomically: true, encoding: .utf8)
+        office.offscreenUsageScope = .menu
+        await office.refreshOffscreenUsage(liveQuotaReadDue: true)
+        for _ in 0..<80 {
+            if office.offscreenMenuBar.title.hasSuffix("/min · 2h0m") { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard office.offscreenMenuBar.title.hasSuffix("/min · 2h0m"), !panel.isVisible else {
+            throw Failure("The Token speed countdown did not update from live quota with Usage closed")
+        }
+        office.offscreenUsageScope = .full
+        _ = try await view.evaluateJavaScript("window.officeOpenUsage()")
+        await office.refreshOffscreenUsage()
+        try button(.settings, in: panel).performClick(nil)
+
         for (mode, result) in [
             ("live", """
                 document.querySelector('#usage-quota-plan').textContent.startsWith('实时账户额度') &&

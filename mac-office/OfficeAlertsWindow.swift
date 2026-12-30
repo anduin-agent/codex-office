@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 
 @MainActor
 private final class OfficeAlertDocument: NSView {
@@ -8,6 +9,67 @@ private final class OfficeAlertDocument: NSView {
 @MainActor
 private final class OfficeAlertButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+@MainActor
+final class OfficeAlertGlassHighlight: NSView {
+    private static let shade = NSColor(srgbRed: 0.06, green: 0.18, blue: 0.18, alpha: 1)
+    private let radius: CGFloat
+    private let shading = NSGradient(starting: OfficeAlertGlassHighlight.shade.withAlphaComponent(0.76),
+                                     ending: OfficeAlertGlassHighlight.shade.withAlphaComponent(0.57))
+    private let glow = NSGradient(starting: NSColor.white.withAlphaComponent(0.16), ending: .clear)
+    private var pointer: NSPoint?
+
+    init(frame: NSRect, radius: CGFloat) {
+        self.radius = radius
+        super.init(frame: frame)
+        let tracking = NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
+                                      owner: self, userInfo: nil)
+        addTrackingArea(tracking)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.acceptsMouseMovedEvents = true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+
+    override func mouseMoved(with event: NSEvent) {
+        pointer = convert(event.locationInWindow, from: nil)
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        pointer = nil
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard bounds.width > 2, bounds.height > 2 else { return }
+        let rim = bounds.insetBy(dx: 0.75, dy: 0.75)
+        let corner = min(radius - 0.75, rim.width / 2, rim.height / 2)
+        let edge = NSBezierPath(roundedRect: rim, xRadius: corner, yRadius: corner)
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            Self.shade.setFill()
+            edge.fill()
+            return
+        }
+        let center = pointer ?? NSPoint(x: bounds.width * 0.79, y: bounds.height * 0.88)
+        NSGraphicsContext.saveGraphicsState()
+        edge.addClip()
+        shading?.draw(in: bounds, angle: 0)
+        glow?.draw(fromCenter: center, radius: 0, toCenter: center,
+                   radius: max(bounds.width * 0.64, bounds.height), options: [])
+        NSGraphicsContext.restoreGraphicsState()
+        NSColor.white.withAlphaComponent(0.56).setStroke()
+        edge.lineWidth = 0.85
+        edge.stroke()
+    }
 }
 
 @MainActor
@@ -25,11 +87,24 @@ final class OfficeUnreadDot: NSView {
 @MainActor
 final class OfficeAlertsWindow: NSObject {
     private static let width: CGFloat = 320
-    private static let ink = NSColor(srgbRed: 0.94, green: 0.96, blue: 0.99, alpha: 1)
-    private static let muted = NSColor(srgbRed: 0.72, green: 0.77, blue: 0.86, alpha: 1)
-    private static let green = NSColor(srgbRed: 0.61, green: 0.90, blue: 0.74, alpha: 1)
-    private static let amber = NSColor(srgbRed: 0.97, green: 0.80, blue: 0.49, alpha: 1)
+    private static let transitionDuration: TimeInterval = 0.34
+    private static let contentFadeDuration: TimeInterval = 0.12
+    private static let contentRevealDelay: TimeInterval = 0.115
+    private static let frameTiming = CAMediaTimingFunction(controlPoints: 0.2, 0.82, 0.29, 1)
+    private static let ink = NSColor.labelColor
+    private static let muted = NSColor.secondaryLabelColor
+    private static let green = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.61, green: 0.90, blue: 0.74, alpha: 1)
+            : NSColor(srgbRed: 0.12, green: 0.39, blue: 0.26, alpha: 1)
+    }
+    private static let amber = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.97, green: 0.80, blue: 0.49, alpha: 1)
+            : NSColor(srgbRed: 0.48, green: 0.31, blue: 0.09, alpha: 1)
+    }
 
+    let materialView: NSView
     private let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                                 backing: .buffered, defer: true)
     private let scroll = NSScrollView(frame: .zero)
@@ -42,14 +117,47 @@ final class OfficeAlertsWindow: NSObject {
     private(set) var isPresented = false
     var hostWindow: NSWindow { panel }
 
-    init(openChat: @escaping (String) -> Void) {
+    init(preferLiquidGlass: Bool = true, openChat: @escaping (String) -> Void) {
         self.openChat = openChat
+        let radius: CGFloat = 19
+        let content = NSView()
+        if #available(macOS 26.0, *), preferLiquidGlass {
+            let glass = NSGlassEffectView()
+            glass.cornerRadius = radius
+            glass.style = .clear
+            glass.tintColor = NSColor(srgbRed: 0.78, green: 0.91, blue: 0.86, alpha: 0.18)
+            content.appearance = NSAppearance(named: .darkAqua)
+            glass.contentView = content
+            let highlight = OfficeAlertGlassHighlight(frame: content.bounds, radius: radius)
+            highlight.autoresizingMask = [.width, .height]
+            content.addSubview(highlight)
+            materialView = glass
+        } else {
+            let frost = NSVisualEffectView()
+            frost.material = .popover
+            frost.blendingMode = .behindWindow
+            frost.state = .active
+            frost.addSubview(content)
+            materialView = frost
+        }
         super.init()
         let surface = NSView()
         surface.wantsLayer = true
-        surface.layer?.backgroundColor = NSColor(srgbRed: 0.10, green: 0.12, blue: 0.16, alpha: 1).cgColor
-        surface.layer?.cornerRadius = 18
+        surface.layer?.cornerRadius = radius
         surface.layer?.masksToBounds = true
+        materialView.translatesAutoresizingMaskIntoConstraints = false
+        content.translatesAutoresizingMaskIntoConstraints = false
+        surface.addSubview(materialView)
+        NSLayoutConstraint.activate([
+            materialView.leadingAnchor.constraint(equalTo: surface.leadingAnchor),
+            materialView.trailingAnchor.constraint(equalTo: surface.trailingAnchor),
+            materialView.topAnchor.constraint(equalTo: surface.topAnchor),
+            materialView.bottomAnchor.constraint(equalTo: surface.bottomAnchor),
+            content.leadingAnchor.constraint(equalTo: materialView.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: materialView.trailingAnchor),
+            content.topAnchor.constraint(equalTo: materialView.topAnchor),
+            content.bottomAnchor.constraint(equalTo: materialView.bottomAnchor),
+        ])
         panel.contentView = surface
         panel.level = .popUpMenu
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
@@ -63,11 +171,10 @@ final class OfficeAlertsWindow: NSObject {
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.scrollerStyle = .overlay
-        scroll.scrollerKnobStyle = .light
         scroll.autohidesScrollers = true
         scroll.verticalScrollElasticity = .none
-        scroll.frame = surface.bounds
-        surface.addSubview(scroll)
+        scroll.frame = content.bounds
+        content.addSubview(scroll)
     }
 
     func update(_ display: OfficeAlertInbox.Display, language: OfficeLanguage) {
@@ -88,7 +195,7 @@ final class OfficeAlertsWindow: NSObject {
         guard opening || position?.anchor != anchor || position?.screen != screen else { return }
         position = (anchor, screen)
         isPresented = true
-        transition += 1
+        if opening { transition += 1 }
         layout(anchor: anchor, screen: screen, opening: opening)
     }
 
@@ -99,8 +206,10 @@ final class OfficeAlertsWindow: NSObject {
         let generation = transition
         if animated, panel.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             let frame = Self.collapsed(panel.frame, anchor: position?.anchor)
+            fadeContent(to: 0)
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.16
+                context.duration = Self.transitionDuration
+                context.timingFunction = Self.frameTiming
                 panel.animator().setFrame(frame, display: true)
             } completionHandler: { [weak self] in
                 Task { @MainActor in
@@ -109,6 +218,7 @@ final class OfficeAlertsWindow: NSObject {
                 }
             }
         } else {
+            scroll.alphaValue = 0
             panel.orderOut(nil)
         }
     }
@@ -138,12 +248,14 @@ final class OfficeAlertsWindow: NSObject {
         scroll.documentView = document
         let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if opening {
+            scroll.alphaValue = animate ? 0 : 1
             panel.setFrame(animate ? Self.collapsed(frame, anchor: anchor) : frame, display: false)
             panel.orderFrontRegardless()
         }
         if animate, panel.frame != frame {
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.24
+                context.duration = opening ? Self.transitionDuration : 0.24
+                context.timingFunction = Self.frameTiming
                 panel.animator().setFrame(frame, display: true)
             }
         } else {
@@ -152,6 +264,21 @@ final class OfficeAlertsWindow: NSObject {
         let y = opening ? 0 : min(previousScroll.y, max(0, document.frame.height - frame.height))
         scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
         scroll.reflectScrolledClipView(scroll.contentView)
+        if opening, animate {
+            let generation = transition
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.contentRevealDelay) { [weak self] in
+                guard let self, self.transition == generation, self.isPresented else { return }
+                self.fadeContent(to: 1)
+            }
+        }
+    }
+
+    private func fadeContent(to alpha: CGFloat) {
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = Self.contentFadeDuration
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            scroll.animator().alphaValue = alpha
+        }
     }
 
     private func build(_ document: NSView, width: CGFloat) {

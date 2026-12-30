@@ -14,6 +14,7 @@ struct TokenUsageSnapshot {
     let todayTokens: Int?
     let quotaPercent: Double?
     let quotaWindow: Int?
+    private let quotaReset: Date?
 
     init?(data: Data) {
         guard let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -32,6 +33,7 @@ struct TokenUsageSnapshot {
         let quota = payload["quota"] as? [String: Any]
         self.quotaPercent = quota?["remaining_percent"] as? Double
         self.quotaWindow = quota?["window_minutes"] as? Int
+        self.quotaReset = officeTimestamp(quota?["resets_at"])
     }
 
     private static let groupedCount = IntegerFormatStyle<Int>.number.locale(Locale(identifier: "en_US"))
@@ -40,6 +42,21 @@ struct TokenUsageSnapshot {
 
     private func quotaText(in language: OfficeLanguage) -> String? {
         quotaPercent.map { $0.formatted(.number.precision(.fractionLength(0...1)).locale(language.locale)) + "%" }
+    }
+
+    func resetCountdown(language: OfficeLanguage, now: Date = Date()) -> (compact: String, localized: String)? {
+        guard let quotaReset, quotaReset > now else { return nil }
+        let minutes = Int(quotaReset.timeIntervalSince(now) / 60)
+        let hours = minutes / 60
+        if hours >= 24 {
+            let days = hours / 24
+            let remainingHours = hours % 24
+            let localized = language.text("\(days)天\(remainingHours)小时", "\(days)d \(remainingHours)h")
+            return ("\(days)d\(remainingHours)h", localized)
+        }
+        let remainingMinutes = minutes % 60
+        let localized = language.text("\(hours)小时\(remainingMinutes)分", "\(hours)h \(remainingMinutes)m")
+        return ("\(hours)h\(remainingMinutes)m", localized)
     }
 
     func title(for metric: MenuBarMetric, language: OfficeLanguage) -> String {
